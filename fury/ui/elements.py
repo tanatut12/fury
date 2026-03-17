@@ -4,6 +4,8 @@ __all__ = [
     "TexturedButton2D",
     "TextButton2D",
     "LineSlider2D",
+    "ListBox2D",
+    "ListBoxItem2D",
     #     "TextBox2D",
     #     "LineSlider2D",
     #     "LineDoubleSlider2D",
@@ -29,10 +31,12 @@ import numpy as np
 from fury.actor import create_mesh
 from fury.io import load_image_texture
 from fury.lib import (
+    EventType,
     plane_geometry,
 )
 from fury.material import _create_mesh_material
 from fury.ui.core import UI, Anchor, Button2D, Disk2D, Rectangle2D, TextBlock2D
+from fury.ui.containers import Panel2D
 
 
 class TexturedButton2D(Button2D):
@@ -3154,6 +3158,420 @@ class LineSlider2D(UI):
 
 #     def resize(self, size):
 #         self.background.resize(size)
+
+
+class ListBoxItem2D(UI):
+    """A single row (slot) displayed in a ListBox2D (v2 architecture).
+
+    Shows one list entry with a background rectangle and text. Used internally
+    by ListBox2D; can also be used standalone for visualization or testing.
+    """
+
+    def __init__(
+        self,
+        list_box=None,
+        size=(100, 30),
+        *,
+        text_color=(0.2, 0.2, 0.2),
+        selected_color=(0.9, 0.6, 0.6),
+        unselected_color=(0.6, 0.6, 0.6),
+        background_opacity=1.0,
+    ):
+        """Initialize the list box item.
+
+        Parameters
+        ----------
+        list_box : ListBox2D or None
+            The ListBox2D this item belongs to. If None, clicks do nothing
+            (for standalone use).
+        size : (int, int)
+            Width and height of the item in pixels.
+        text_color : tuple of 3 floats
+            Color of the text.
+        selected_color : tuple of 3 floats
+            Background color when selected.
+        unselected_color : tuple of 3 floats
+            Background color when not selected.
+        background_opacity : float
+            Opacity of the background.
+        """
+        self._element = None
+        self._list_box = list_box
+        self._slot_size = size
+        super(ListBoxItem2D, self).__init__(position=(0, 0))
+        self.background.resize(size)
+        self.textblock.resize(size)
+        # TextBlock2D.resize sets actor.max_width = size[1]; use width for single-line.
+        self.textblock.actor.max_width = size[0]
+        self.background_opacity = background_opacity
+        self.selected = False
+        self.text_color = text_color
+        self.textblock.color = text_color
+        self.selected_color = selected_color
+        self.unselected_color = unselected_color
+        self.background.opacity = background_opacity
+        self.deselect()
+
+    def _setup(self):
+        """Create the background (Rectangle2D) and label (TextBlock2D)."""
+        self.background = Rectangle2D(size=(1, 1))
+        self.textblock = TextBlock2D(
+            justification="left",
+            vertical_justification="middle",
+            size=(1, 1),
+        )
+        self.background.on_left_mouse_button_pressed = self._click_callback
+        self.textblock.on_left_mouse_button_pressed = self._click_callback
+
+    def _get_actors(self):
+        """Return actors composing this UI component."""
+        return self.background.actors + self.textblock.actors
+
+    def _get_size(self):
+        """Return the size of this item."""
+        return np.array(self.background.size)
+
+    def _update_actors_position(self):
+        """Position background and text within the item."""
+        pos = self._position
+        sz = self.size
+        self.background.z_order = self.z_order + 1
+        self.textblock.z_order = self.z_order + 1
+        self.background.set_position((pos[0], pos[1]))
+        self.textblock.set_position(
+            (pos[0] + 8, pos[1]),
+            x_anchor=Anchor.LEFT,
+            y_anchor=Anchor.TOP,
+        )
+
+    def _click_callback(self, event):
+        """Handle left click: notify list_box if set."""
+        if self._list_box is None:
+            return
+        multiselect = bool(getattr(event, "ctrl_key", False))
+        range_select = bool(getattr(event, "shift_key", False))
+        mods = getattr(event, "modifiers", None)
+        if mods:
+            multiselect = multiselect or ("Control" in mods)
+            range_select = range_select or ("Shift" in mods)
+        self._list_box.select(
+            item=self,
+            multiselect=multiselect,
+            range_select=range_select,
+        )
+
+    def deselect(self):
+        """Mark this item as unselected."""
+        self.background.color = self.unselected_color
+        self.background.actor.material.color = np.array(
+            [*self.unselected_color, self.background_opacity]
+        )
+        self.textblock.bold = False
+        if self.textblock.message:
+            self.textblock.message = self.textblock.message
+        self.selected = False
+
+    def select(self):
+        """Mark this item as selected."""
+        self.textblock.bold = True
+        if self.textblock.message:
+            self.textblock.message = self.textblock.message
+        self.background.color = self.selected_color
+        self.background.actor.material.color = np.array(
+            [*self.selected_color, self.background_opacity]
+        )
+        self.selected = True
+
+    @property
+    def element(self):
+        """The value (object) displayed in this slot."""
+        return self._element
+
+    @element.setter
+    def element(self, value):
+        self._element = value
+        self.textblock.message = "" if self._element is None else str(value)
+
+    def resize(self, size):
+        """Resize the item to the given (width, height)."""
+        self.background.resize(size)
+        self.textblock.resize(size)
+
+
+class ListBox2D(UI):
+    """UI component that allows the user to select items from a list (v2).
+
+    This ports the legacy ListBox2D behavior to the v2 UI architecture while
+    preserving the user-facing API as much as possible.
+    """
+
+    def __init__(
+        self,
+        values,
+        *,
+        position=(0, 0),
+        size=(100, 300),
+        multiselection=True,
+        reverse_scrolling=False,
+        font_size=20,
+        line_spacing=1.4,
+        text_color=(0.2, 0.2, 0.2),
+        selected_color=(0.9, 0.6, 0.6),
+        unselected_color=(0.6, 0.6, 0.6),
+        scroll_bar_active_color=(0.6, 0.2, 0.2),
+        scroll_bar_inactive_color=(0.9, 0.0, 0.0),
+        background_opacity=1.0,
+        z_order=0,
+    ):
+        self.values = list(values)
+        self.multiselection = multiselection
+        self.reverse_scrolling = reverse_scrolling
+
+        self.panel_size = np.array(size, dtype=int)
+        self.font_size = font_size
+        self.line_spacing = line_spacing
+        self.slot_height = int(self.font_size * self.line_spacing)
+
+        self.text_color = text_color
+        self.selected_color = selected_color
+        self.unselected_color = unselected_color
+        self.background_opacity = background_opacity
+
+        self.scroll_bar_active_color = scroll_bar_active_color
+        self.scroll_bar_inactive_color = scroll_bar_inactive_color
+
+        self.view_offset = 0
+        self.slots = []
+        self.selected = []
+        self.last_selection_idx = 0
+
+        self.scroll_init_position = 0
+        self._scroll_drag_start_offset = 0
+        self.scroll_step_size = 0
+
+        super(ListBox2D, self).__init__(
+            position=position, x_anchor=Anchor.LEFT, y_anchor=Anchor.TOP, z_order=z_order
+        )
+
+        self.on_change = lambda: None
+        self._recompute_scroll_metrics()
+        self.update()
+
+    def _setup(self):
+        self.margin = 10
+        size = self.panel_size
+
+        available_h = max(0, size[1] - 2 * self.margin)
+        self.nb_slots = max(1, int(available_h // max(1, self.slot_height)))
+
+        self.panel = Panel2D(
+            size=tuple(size),
+            color=(1, 1, 1),
+            opacity=self.background_opacity,
+            has_border=True,
+            border_width=0,
+        )
+        self._children.append(self.panel)
+
+        # Scroll bar
+        scroll_bar_height = 0
+        if len(self.values) > 0:
+            scroll_bar_height = self.nb_slots * available_h / max(1, len(self.values))
+        scroll_bar_height = max(0, float(scroll_bar_height))
+
+        self.scroll_bar = Rectangle2D(size=(max(1, int(size[0] / 20)), scroll_bar_height))
+        self.scroll_bar.color = self.scroll_bar_inactive_color
+        self.scroll_bar.opacity = self.background_opacity
+
+        if len(self.values) <= self.nb_slots:
+            self.scroll_bar.set_visibility(False)
+            self.scroll_bar.height = 0
+
+        sb_w, sb_h = self.scroll_bar.size
+        self._scroll_bar_base_coords = (
+            int(size[0] - self.margin - sb_w),
+            int(self.margin),
+        )
+        self.panel.add_element(self.scroll_bar, self._scroll_bar_base_coords)
+
+        self.scroll_bar.on_left_mouse_button_pressed = self._scroll_click_callback
+        self.scroll_bar.on_left_mouse_button_released = self._scroll_release_callback
+        self.scroll_bar.on_left_mouse_button_dragged = self._scroll_drag_callback
+
+        # Slots
+        self.slot_width = int(
+            size[0] - self.scroll_bar.size[0] - 3 * self.margin
+        )
+        self.slot_width = max(1, self.slot_width)
+
+        top_margin = self.margin
+        for i in range(self.nb_slots):
+            item = ListBoxItem2D(
+                list_box=self,
+                size=(self.slot_width, self.slot_height),
+                text_color=self.text_color,
+                selected_color=self.selected_color,
+                unselected_color=self.unselected_color,
+                background_opacity=self.background_opacity,
+            )
+            item.textblock.font_size = self.font_size
+            self.slots.append(item)
+            self.panel.add_element(item, (self.margin, top_margin + i * self.slot_height))
+
+        # Wheel scrolling (best-effort; depends on backend supporting wheel events).
+        try:
+            wheel_type = EventType.WHEEL  # type: ignore[attr-defined]
+        except Exception:
+            wheel_type = None
+
+        if wheel_type is not None:
+            for slot in self.slots:
+                for actor in slot.actors:
+                    actor.add_event_handler(self._wheel_callback, wheel_type)
+            for actor in self.panel.background.actors:
+                actor.add_event_handler(self._wheel_callback, wheel_type)
+
+    def _get_actors(self):
+        # All rendering is done by children (panel -> slots & scrollbar).
+        return []
+
+    def _get_size(self):
+        return self.panel_size
+
+    def _update_actors_position(self):
+        self.panel.set_position(self.get_position(x_anchor=Anchor.LEFT, y_anchor=Anchor.TOP))
+
+    def _recompute_scroll_metrics(self):
+        if len(self.values) <= self.nb_slots or self.scroll_bar.height == 0:
+            self.scroll_step_size = 0
+            return
+        denom = len(self.values) - self.nb_slots
+        denom = max(1, denom)
+        self.scroll_step_size = (
+            self.slot_height * self.nb_slots - self.scroll_bar.height
+        ) / denom
+
+    def _set_scrollbar_for_view_offset(self):
+        if len(self.values) <= self.nb_slots or self.scroll_step_size == 0:
+            return
+        dy = int(round(self.view_offset * self.scroll_step_size))
+        # Increasing y moves the bar downwards within the panel.
+        new_coords = (
+            int(self._scroll_bar_base_coords[0]),
+            int(self._scroll_bar_base_coords[1] + dy),
+        )
+        self.panel.update_element(self.scroll_bar, new_coords)
+
+    def _wheel_callback(self, event):
+        dy = getattr(event, "dy", 0)
+        if dy == 0:
+            return
+        scroll_down = dy < 0
+        if self.reverse_scrolling:
+            scroll_down = not scroll_down
+        if scroll_down:
+            self._scroll_down(1)
+        else:
+            self._scroll_up(1)
+
+    def _scroll_click_callback(self, event):
+        self.scroll_bar.color = self.scroll_bar_active_color
+        self.scroll_init_position = getattr(event, "y", 0)
+        self._scroll_drag_start_offset = self.view_offset
+
+    def _scroll_release_callback(self, _event):
+        self.scroll_bar.color = self.scroll_bar_inactive_color
+
+    def _scroll_drag_callback(self, event):
+        if self.scroll_step_size == 0:
+            return
+        y = getattr(event, "y", 0)
+        offset = int((y - self.scroll_init_position) / self.scroll_step_size)
+        # Dragging up should reduce view_offset.
+        target = self._scroll_drag_start_offset - offset
+        self.view_offset = int(np.clip(target, 0, max(0, len(self.values) - self.nb_slots)))
+        self.update()
+        self._set_scrollbar_for_view_offset()
+
+    def _scroll_up(self, steps):
+        if self.view_offset <= 0:
+            return
+        self.view_offset = max(0, self.view_offset - steps)
+        self.update()
+        self._set_scrollbar_for_view_offset()
+
+    def _scroll_down(self, steps):
+        view_end = self.view_offset + self.nb_slots
+        if view_end >= len(self.values):
+            return
+        self.view_offset = min(len(self.values) - self.nb_slots, self.view_offset + steps)
+        self.update()
+        self._set_scrollbar_for_view_offset()
+
+    def update(self):
+        view_start = self.view_offset
+        view_end = view_start + self.nb_slots
+        values_to_show = self.values[view_start:view_end]
+
+        for i, choice in enumerate(values_to_show):
+            slot = self.slots[i]
+            slot.element = choice
+            slot.set_visibility(True)
+            if slot.size[1] != self.slot_height:
+                slot.resize((self.slot_width, self.slot_height))
+            if choice in self.selected:
+                slot.select()
+            else:
+                slot.deselect()
+
+        for slot in self.slots[len(values_to_show) :]:
+            slot.element = None
+            slot.set_visibility(False)
+            slot.resize((self.slot_width, 0))
+            slot.deselect()
+
+    def update_scrollbar(self):
+        self.scroll_bar.set_visibility(True)
+        if len(self.values) <= self.nb_slots:
+            self.scroll_bar.set_visibility(False)
+            self.scroll_bar.height = 0
+            self._recompute_scroll_metrics()
+            return
+
+        available_h = max(0, self.panel_size[1] - 2 * self.margin)
+        self.scroll_bar.height = self.nb_slots * available_h / max(1, len(self.values))
+        self._recompute_scroll_metrics()
+        sb_w, sb_h = self.scroll_bar.size
+        self._scroll_bar_base_coords = (
+            int(self.panel_size[0] - self.margin - sb_w),
+            int(self.margin),
+        )
+        self.panel.update_element(self.scroll_bar, self._scroll_bar_base_coords)
+        self._set_scrollbar_for_view_offset()
+
+    def clear_selection(self):
+        self.selected.clear()
+
+    def select(self, item, *, multiselect=False, range_select=False):
+        selection_idx = self.values.index(item.element)
+        if self.multiselection and range_select:
+            self.clear_selection()
+            step = 1 if selection_idx >= self.last_selection_idx else -1
+            for i in range(self.last_selection_idx, selection_idx + step, step):
+                self.selected.append(self.values[i])
+        elif self.multiselection and multiselect:
+            if item.element in self.selected:
+                self.selected.remove(item.element)
+            else:
+                self.selected.append(item.element)
+            self.last_selection_idx = selection_idx
+        else:
+            self.clear_selection()
+            self.selected.append(item.element)
+            self.last_selection_idx = selection_idx
+
+        self.on_change()
+        self.update()
 
 
 # class FileMenu2D(UI):
